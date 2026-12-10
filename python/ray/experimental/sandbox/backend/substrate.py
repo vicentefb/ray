@@ -196,6 +196,7 @@ class SubstrateSettings:
         suspend_mode: str = "local",
         rpc_timeout: float = DEFAULT_RPC_TIMEOUT_S,
         client_factory: Optional[str] = None,
+        map_cap: int = _MAP_CAP,
     ):
         self.endpoint = endpoint
         self.auth_token = auth_token
@@ -215,6 +216,9 @@ class SubstrateSettings:
                 f"not {rpc_timeout!r}"
             )
         self.client_factory = client_factory
+        self.map_cap = int(map_cap)
+        if self.map_cap < 1:
+            raise ValueError(f"RAY_SUBSTRATE_MAP_CAP must be >= 1, not {map_cap!r}")
 
     @classmethod
     def from_env(
@@ -234,6 +238,7 @@ class SubstrateSettings:
                 e.get("RAY_SUBSTRATE_RPC_TIMEOUT_S") or DEFAULT_RPC_TIMEOUT_S
             ),
             client_factory=e.get(_CLIENT_FACTORY_ENV) or None,
+            map_cap=int(e.get("RAY_SUBSTRATE_MAP_CAP") or _MAP_CAP),
         )
 
 
@@ -431,10 +436,18 @@ async def _make_client(settings: SubstrateSettings) -> Any:
     except ImportError as err:
         raise ImportError(SDK_MISSING_MESSAGE) from err
     # Built on the loop thread: a grpc.aio channel belongs to the loop that
-    # creates it. One channel (one HTTP/2 connection) per process. An empty
-    # token sends none; None would make the SDK read SUBSTRATE_ENV_AUTH_TOKEN,
-    # which this backend doesn't use.
-    return ate_env_rl.Client(settings.endpoint, auth_token=settings.auth_token or "")
+    # creates it. For dns:/// headless service endpoints, enable client-side
+    # round_robin load balancing across all resolved ate-env-api pod IPs.
+    # An empty token sends none; None would make the SDK read
+    # SUBSTRATE_ENV_AUTH_TOKEN, which this backend doesn't use.
+    channel_options = None
+    if settings.endpoint.startswith("dns:///"):
+        channel_options = [("grpc.lb_policy_name", "round_robin")]
+    return ate_env_rl.Client(
+        settings.endpoint,
+        auth_token=settings.auth_token or "",
+        channel_options=channel_options,
+    )
 
 
 def _shared_client(settings: SubstrateSettings) -> Any:
@@ -974,6 +987,10 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
     ):
         super().__init__(image_manager=image_manager or _NoopImageManager())
         self.settings = settings or SubstrateSettings.from_env()
+        if self.settings.map_cap > _meta.cap:
+            _meta.cap = self.settings.map_cap
+        if self.settings.map_cap > _used_handles.cap:
+            _used_handles.cap = self.settings.map_cap
         if not self.settings.client_factory:
             if importlib.util.find_spec("ate_env_rl") is None:
                 raise ImportError(SDK_MISSING_MESSAGE)

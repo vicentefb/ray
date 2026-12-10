@@ -1580,6 +1580,50 @@ def test_settings_validation():
     for bad in ('{"a": null}', "=v"):
         with pytest.raises(ValueError):
             sb.SubstrateSettings.from_env({"RAY_SUBSTRATE_WORKER_SELECTOR": bad})
+    for bad in ("0", "-5"):
+        with pytest.raises(ValueError, match="RAY_SUBSTRATE_MAP_CAP"):
+            sb.SubstrateSettings.from_env({"RAY_SUBSTRATE_MAP_CAP": bad})
+
+
+def test_map_cap_expands_process_caches(fake, monkeypatch):
+    orig_meta_cap = sb._meta.cap
+    orig_handles_cap = sb._used_handles.cap
+    try:
+        settings = sb.SubstrateSettings.from_env(
+            {
+                "RAY_SUBSTRATE_MAP_CAP": str(orig_meta_cap + 1024),
+                sb._CLIENT_FACTORY_ENV: sb.SubstrateSettings.from_env().client_factory,
+            }
+        )
+        sb.SubstrateSandboxBackend(settings=settings)
+        assert sb._meta.cap == orig_meta_cap + 1024
+        assert sb._used_handles.cap == orig_handles_cap + 1024
+    finally:
+        sb._meta.cap = orig_meta_cap
+        sb._used_handles.cap = orig_handles_cap
+
+
+def test_make_client_enables_round_robin_for_dns_endpoint(monkeypatch):
+    import asyncio
+
+    seen = []
+
+    class Client:
+        def __init__(self, endpoint, **kwargs):
+            seen.append((endpoint, kwargs))
+
+    monkeypatch.setitem(sys.modules, "ate_env_rl", SimpleNamespace(Client=Client))
+    asyncio.run(
+        sb._make_client(
+            sb.SubstrateSettings(
+                endpoint="dns:///ate-env-api-headless.ate-env.svc.cluster.local:7777"
+            )
+        )
+    )
+    assert seen[-1][1]["channel_options"] == [("grpc.lb_policy_name", "round_robin")]
+
+    asyncio.run(sb._make_client(sb.SubstrateSettings(endpoint="localhost:7777")))
+    assert seen[-1][1]["channel_options"] is None
 
 
 if __name__ == "__main__":
